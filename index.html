@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Meditate</title>
+
+  <!-- PWA 支持 -->
+  <link rel="manifest" href="manifest.json" />
+  <meta name="theme-color" content="#000000" />
+
+  <!-- iOS 专用配置 -->
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Meditate" />
+  <link rel="apple-touch-icon" href="icon-180.png" />
+  <link rel="apple-touch-startup-image" href="icon-180.png" />
+  <style>
+    :root { color-scheme: dark; }
+    html, body {
+      height: 100%;
+      margin: 0;
+      background: #000;
+      overflow: hidden;
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Arial, "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+
+    .wrap {
+      height: 100%;
+      display: grid;
+      place-items: center;
+    }
+
+    .stack {
+      display: grid;
+      place-items: center;
+      gap: 18px;
+    }
+
+    /* ✅ 圆形按钮 */
+    #btn {
+      background: #fff;
+      color: #000;
+      border: 0;
+      width: 170px;
+      height: 170px;
+      border-radius: 999px; /* 圆 */
+      font-size: 16px;
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+      cursor: pointer;
+      user-select: none;
+      -webkit-tap-highlight-color: transparent;
+      transition: transform 180ms ease, filter 180ms ease;
+      box-shadow: 0 0 0 1px rgba(255,255,255,0.25), 0 14px 50px rgba(255,255,255,0.08);
+    }
+    #btn:active { transform: scale(0.98); }
+    #btn.running { filter: brightness(0.95); }
+
+    /* ✅ 极简计时显示 */
+    #timer {
+      color: rgba(255,255,255,0.78);
+      font-size: 14px;
+      letter-spacing: 0.08em;
+      text-align: center;
+      min-height: 18px; /* 防抖动：没文字也占位 */
+      user-select: none;
+    }
+
+    /* 呼吸感背景（很轻） */
+    .breath {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      background: radial-gradient(circle at 50% 50%, rgba(255,255,255,0.05), rgba(0,0,0,0) 45%);
+      opacity: 0;
+      transition: opacity 600ms ease;
+    }
+    .breath.running {
+      opacity: 1;
+      animation: breathe 8s ease-in-out infinite;
+    }
+    @keyframes breathe {
+      0%, 100% { transform: scale(1); opacity: 0.10; }
+      50% { transform: scale(1.06); opacity: 0.18; }
+    }
+
+    /* 长按显示统计（可选） */
+    #info {
+      position: fixed;
+      left: 50%;
+      bottom: 18px;
+      transform: translateX(-50%);
+      color: rgba(255,255,255,0.72);
+      font-size: 12px;
+      letter-spacing: 0.04em;
+      text-align: center;
+      padding: 10px 12px;
+      border-radius: 12px;
+      background: rgba(255,255,255,0.06);
+      backdrop-filter: blur(8px);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 220ms ease;
+      white-space: nowrap;
+    }
+    #info.show { opacity: 1; }
+  </style>
+</head>
+<body>
+  <div class="breath" id="breath" aria-hidden="true"></div>
+
+  <main class="wrap">
+    <div class="stack">
+      <button id="btn" type="button" aria-pressed="false">START</button>
+      <div id="timer"></div>
+    </div>
+  </main>
+
+  <div id="info" role="status" aria-live="polite"></div>
+
+  <!-- ✅ 用你的本地音乐：把 music.mp3 放同文件夹 -->
+  <audio id="audio" preload="auto" loop playsinline></audio>
+
+<script>
+(() => {
+  // ========= 配置 =========
+  // 把 index.html 和 music.mp3 放在同一个文件夹
+  const AUDIO_URL = "medi.mp3";
+  const STORAGE_KEY = "meditation_log_v1";
+
+  // ========= 元素 =========
+  const btn = document.getElementById("btn");
+  const breath = document.getElementById("breath");
+  const info = document.getElementById("info");
+  const timerEl = document.getElementById("timer");
+  const audio = document.getElementById("audio");
+
+  audio.src = AUDIO_URL;
+  audio.volume = 0.9;
+
+  // ========= 状态 =========
+  let running = false;
+  let startAt = 0;
+  let rafId = null;
+
+  // ========= 工具 =========
+  const loadLog = () => {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return { totalMs: 0, sessions: [] };
+      const p = JSON.parse(raw);
+      if (typeof p?.totalMs !== "number" || !Array.isArray(p?.sessions)) return { totalMs: 0, sessions: [] };
+      return p;
+    } catch { return { totalMs: 0, sessions: [] }; }
+  };
+
+  const saveLog = (log) => localStorage.setItem(STORAGE_KEY, JSON.stringify(log));
+
+  const fmtMs = (ms) => {
+    const s = Math.max(0, Math.floor(ms / 1000));
+    const hh = Math.floor(s / 3600);
+    const mm = Math.floor((s % 3600) / 60);
+    const ss = s % 60;
+    const pad = (n) => String(n).padStart(2, "0");
+    return hh > 0 ? `${hh}:${pad(mm)}:${pad(ss)}` : `${mm}:${pad(ss)}`;
+  };
+
+  const tick = () => {
+    if (!running) return;
+    const elapsed = performance.now() - startAt;
+    timerEl.textContent = fmtMs(elapsed);   // ✅ 实时计时显示
+    rafId = requestAnimationFrame(tick);
+  };
+
+  // ========= 开始/结束 =========
+  const begin = async () => {
+    running = true;
+    startAt = performance.now();
+
+    btn.classList.add("running");
+    breath.classList.add("running");
+    btn.setAttribute("aria-pressed", "true");
+    btn.textContent = "STOP";
+
+    // 先把计时置 0
+    timerEl.textContent = "0:00";
+
+    try {
+      await audio.play();
+    } catch (e) {
+      // 最少提示：保持简单
+      running = false;
+      btn.classList.remove("running");
+      breath.classList.remove("running");
+      btn.setAttribute("aria-pressed", "false");
+      btn.textContent = "START";
+      timerEl.textContent = "";
+      alert("浏览器阻止了播放，请再点一次 START。");
+      return;
+    }
+
+    rafId = requestAnimationFrame(tick);
+  };
+
+  const end = () => {
+    if (!running) return;
+    running = false;
+    if (rafId) cancelAnimationFrame(rafId);
+
+    const durMs = performance.now() - startAt;
+
+    audio.pause();
+    audio.currentTime = 0;
+
+    btn.classList.remove("running");
+    breath.classList.remove("running");
+    btn.setAttribute("aria-pressed", "false");
+    btn.textContent = "START";
+
+    // ✅ 结束后保留本次时长显示（你也可以改成清空）
+    timerEl.textContent = fmtMs(durMs);
+
+    // ✅ 记录
+    const log = loadLog();
+    log.totalMs += durMs;
+    log.sessions.push({
+      startISO: new Date(Date.now() - durMs).toISOString(),
+      endISO: new Date().toISOString(),
+      durMs
+    });
+    if (log.sessions.length > 500) log.sessions = log.sessions.slice(-500);
+    saveLog(log);
+  };
+
+  // ========= 点击切换 =========
+  btn.addEventListener("click", async () => {
+    // 如果正在显示统计信息，则点击先隐藏（不打断冥想）
+    if (info.classList.contains("show")) {
+      info.classList.remove("show");
+      return;
+    }
+    if (!running) await begin();
+    else end();
+  });
+
+  // ========= 长按显示统计（仍保持极简） =========
+  let pressTimer = null;
+
+  const showStats = () => {
+    const log = loadLog();
+    const total = fmtMs(log.totalMs);
+    const last = log.sessions.length ? fmtMs(log.sessions[log.sessions.length - 1].durMs) : "0:00";
+    info.textContent = `Total ${total} · Last ${last} · Sessions ${log.sessions.length}`;
+    info.classList.add("show");
+  };
+
+  const onPressStart = () => {
+    info.classList.remove("show");
+    pressTimer = setTimeout(showStats, 420);
+  };
+  const onPressEnd = () => {
+    if (pressTimer) clearTimeout(pressTimer);
+    pressTimer = null;
+    if (info.classList.contains("show")) setTimeout(() => info.classList.remove("show"), 1200);
+  };
+
+  btn.addEventListener("mousedown", onPressStart);
+  btn.addEventListener("mouseup", onPressEnd);
+  btn.addEventListener("mouseleave", onPressEnd);
+  btn.addEventListener("touchstart", onPressStart, { passive: true });
+  btn.addEventListener("touchend", onPressEnd);
+  btn.addEventListener("touchcancel", onPressEnd);
+
+  // 页面关闭时自动结束并记录（避免丢时长）
+  window.addEventListener("beforeunload", () => { if (running) end(); });
+
+  // ========= 注册 Service Worker（离线支持）=========
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("sw.js").catch(() => {});
+  }
+})();
+</script>
+</body>
+</html>
